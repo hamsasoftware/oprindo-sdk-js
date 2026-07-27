@@ -1,15 +1,18 @@
 {
   "name": "@oprindo/sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "prepublishOnly": "tsc -p tsconfig.build.json"
+    "prepare": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
     "@contentauth/c2pa-node": "0.7.0"
@@ -28,8 +31,8 @@
     "article-50",
     "watermarking"
   ],
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "files": [
     "dist",
     "README.md",
@@ -41,15 +44,7 @@
   "author": "Hamsa Software Ltd (https://oprindo.com)",
   "bugs": "https://github.com/hexrift/oprindo-sdk-js/issues",
   "publishConfig": {
-    "access": "public",
-    "main": "./dist/index.js",
-    "types": "./dist/index.d.ts",
-    "exports": {
-      ".": {
-        "types": "./dist/index.d.ts",
-        "default": "./dist/index.js"
-      }
-    }
+    "access": "public"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
