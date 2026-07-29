@@ -1,6 +1,6 @@
 {
   "name": "@oprindo/sdk",
-  "version": "0.1.1",
+  "version": "1.0.0",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
@@ -12,12 +12,13 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "prepare": "tsc -p tsconfig.build.json"
+    "prepare": "tsc -p tsconfig.build.json",
+    "test": "tsx --test test/*.test.ts"
   },
   "dependencies": {
     "@contentauth/c2pa-node": "0.7.0"
   },
-  "description": "Oprindo SDK \u2014 C2PA signing identity and implementation evidence for generative-AI providers. Content-local by default.",
+  "description": "Oprindo SDK — C2PA signing identity and implementation evidence for generative-AI providers. Content-local by default.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hexrift/oprindo-sdk-js.git"
@@ -48,6 +49,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "typescript": "^5.5.3"
+    "typescript": "^5.5.3",
+    "tsx": "^4.19.0"
   }
 }
