@@ -1,5 +1,13 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { Reader, Builder } from "@contentauth/c2pa-node";
+import { withActionsAssertionFirst } from "./c2pa/claim-order.js";
+import {
+  manifestStoreFragments,
+  readManifestStore,
+  replaceInStore,
+  writeManifestStore,
+} from "./c2pa/manifest-store.js";
+import { BUILDER_SETTINGS, READER_SETTINGS } from "./c2pa/settings.js";
 
 /**
  * Oprindo TypeScript SDK — three verbs: mark, verify, evidence.
@@ -8,6 +16,12 @@ import { Reader, Builder } from "@contentauth/c2pa-node";
  * YOUR machine. The only thing sent to Oprindo is the claim structure —
  * kilobytes of metadata and hashes. Your media bytes never leave your
  * process in this mode.
+ *
+ * Output conforms to the C2PA Conformance Program requirements applied to
+ * Oprindo's own generator product: every assertion in `created_assertions`
+ * with the actions assertion first, trust lists loaded on the validation and
+ * ingredient-ingestion paths, and an inception action that reflects where the
+ * content actually came from.
  */
 
 export interface OprindoConfig {
@@ -15,15 +29,37 @@ export interface OprindoConfig {
   baseUrl?: string;
 }
 
+export interface MarkAction {
+  /**
+   * `c2pa.created` — this asset originated with your product.
+   * `c2pa.opened`  — it arrived already carrying provenance; you are adding to
+   *                  a chain rather than starting one.
+   * `c2pa.edited`  — a modification. Not a valid INCEPTION action on its own;
+   *                  it must accompany one of the above.
+   */
+  action: "c2pa.created" | "c2pa.opened" | "c2pa.edited";
+  /**
+   * Required for `c2pa.created` and `c2pa.edited`, and REFUSED for
+   * `c2pa.opened`: the origin of content you merely opened is the parent
+   * manifest's to state, not yours.
+   */
+  digitalSourceType?: string;
+  softwareAgent?: string;
+}
+
 export interface MarkOptions {
   /** Your product's generator identity, shown in the manifest. */
   generator: { name: string; version: string };
-  /** AI provenance action; defaults to c2pa.created + trainedAlgorithmicMedia. */
-  actions?: {
-    action: "c2pa.created" | "c2pa.edited";
-    digitalSourceType: string;
-    softwareAgent?: string;
-  }[];
+  /**
+   * Provenance actions. Omit this and the SDK picks the correct inception
+   * action by inspecting the asset: `c2pa.created` with
+   * `trainedAlgorithmicMedia` for content with no prior manifest, and
+   * `c2pa.opened` for content that arrives with one.
+   *
+   * Supplying them yourself is supported, but `c2pa.created` over an asset
+   * that already carries provenance is refused — see the class docs.
+   */
+  actions?: MarkAction[];
   title?: string;
 }
 
@@ -46,15 +82,77 @@ export interface VerifyResult {
   validationStatus: { code: string; explanation: string | null }[];
 }
 
-const DEFAULT_ACTIONS = [
-  {
-    action: "c2pa.created" as const,
-    digitalSourceType:
-      "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
-  },
-];
+const TRAINED_ALGORITHMIC_MEDIA =
+  "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia";
+
+/**
+ * Instance id given to the parent ingredient, so the inception action can name
+ * what it opened. Any stable value works; it only has to match on both sides.
+ */
+const PARENT_INGREDIENT_ID = "xmp:iid:oprindo-parent-ingredient";
+
+/** COSE_Sign1 is padded to exactly this by the signing service. */
+const RESERVE_SIZE = 30_000;
 
 const sha256hex = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+
+/**
+ * The inception action for an asset, chosen by what the asset actually is.
+ *
+ * C2PA requires the inception action to reflect origin: `c2pa.created` only
+ * when the asset originates here, `c2pa.opened` when it arrived with prior
+ * provenance. Asserting creation over ingested content claims an origin the
+ * signer cannot vouch for — and `c2pa.opened` carries no digitalSourceType for
+ * the same reason.
+ */
+function defaultActions(hasPriorManifest: boolean): MarkAction[] {
+  return hasPriorManifest
+    ? [{ action: "c2pa.opened" }]
+    : [{ action: "c2pa.created", digitalSourceType: TRAINED_ALGORITHMIC_MEDIA }];
+}
+
+/**
+ * Validate caller-supplied actions against what the asset is, and link
+ * `c2pa.opened` to the ingredient it opened.
+ *
+ * The link is mandatory: "Any c2pa.opened or c2pa.placed action must have an
+ * associated ingredient identified by the ingredientIds parameter field."
+ * Without it c2pa-rs raises assertion.action.ingredientMismatch and the whole
+ * asset reads Invalid — an unlinked c2pa.opened is worse than the wrong-action
+ * problem it fixes.
+ */
+function resolveActions(
+  actions: MarkAction[],
+  hasPriorManifest: boolean,
+): (MarkAction & { parameters?: { ingredientIds: string[] } })[] {
+  return actions.map((action) => {
+    if (action.action === "c2pa.created" && hasPriorManifest) {
+      throw new OprindoError(
+        "action_not_permitted",
+        0,
+        "this asset already carries a C2PA manifest, so it was not created here — " +
+          "use c2pa.opened, or omit `actions` and the SDK will choose correctly",
+      );
+    }
+    if (action.action !== "c2pa.opened") return action;
+    if (action.digitalSourceType !== undefined) {
+      throw new OprindoError(
+        "action_not_permitted",
+        0,
+        "c2pa.opened must not assert a digitalSourceType — the origin of content " +
+          "you opened is the parent manifest's to state",
+      );
+    }
+    if (!hasPriorManifest) {
+      throw new OprindoError(
+        "action_not_permitted",
+        0,
+        "c2pa.opened requested but this asset carries no prior manifest to open",
+      );
+    }
+    return { ...action, parameters: { ingredientIds: [PARENT_INGREDIENT_ID] } };
+  });
+}
 
 export class Oprindo {
   private readonly apiKey: string;
@@ -70,7 +168,30 @@ export class Oprindo {
    * embed. Media bytes stay local; only the claim is transmitted.
    */
   async mark(asset: Asset, opts: MarkOptions): Promise<MarkResult> {
-    const actions = opts.actions ?? DEFAULT_ACTIONS;
+    const input = { buffer: asset.buffer, mimeType: asset.mimeType };
+    // Whether the input already carries provenance decides both that a parentOf
+    // ingredient is added and that c2pa.opened can name it, so it is settled
+    // once, up front, and both follow from the same answer.
+    //
+    // This read must not FAIL OPEN. An unreadable manifest is not the same as no
+    // manifest, and treating it as one would assert c2pa.created over content
+    // that arrived with provenance — the precise overreach the inception-action
+    // rule exists to prevent, reintroduced through an error path. Refuse instead.
+    let hasPriorManifest: boolean;
+    try {
+      hasPriorManifest = (await Reader.fromAsset(input, READER_SETTINGS)) !== null;
+    } catch (err) {
+      throw new OprindoError(
+        "asset_unreadable",
+        0,
+        "this asset carries provenance that could not be read, so its origin cannot be " +
+          `established and it will not be marked: ${(err as Error).message}`,
+      );
+    }
+    const actions = resolveActions(
+      opts.actions ?? defaultActions(hasPriorManifest),
+      hasPriorManifest,
+    );
     const assetSha256 = sha256hex(asset.buffer);
     // Sandbox (test-key) signatures must carry a visible sandbox marker in
     // generator info — the platform refuses them otherwise (trust-state
@@ -91,7 +212,6 @@ export class Oprindo {
     }
     let signResponse: SignResp | null = null;
 
-    const RESERVE_SIZE = 30_000;
     const signViaOprindo = async (toBeSigned: Buffer): Promise<Buffer> => {
       const body = {
         reserve_size: RESERVE_SIZE,
@@ -130,38 +250,126 @@ export class Oprindo {
       return Buffer.from(resp.cose_sign1, "base64");
     };
 
-    const builder = Builder.withJson({
-      claim_generator_info: [{ name: generator.name, version: generator.version }],
-      format: asset.mimeType,
-      ...(opts.title ? { title: opts.title } : {}),
-      assertions: [{ label: "c2pa.actions", data: { actions } }],
-    } as Parameters<typeof Builder.withJson>[0]);
+    const builder = Builder.withJson(
+      {
+        claim_generator_info: [{ name: generator.name, version: generator.version }],
+        format: asset.mimeType,
+        ...(opts.title ? { title: opts.title } : {}),
+        assertions: [{ label: "c2pa.actions", data: { actions } }],
+      } as Parameters<typeof Builder.withJson>[0],
+      BUILDER_SETTINGS,
+    );
 
+    // If the input already carries a manifest, reference it as an ingredient
+    // (with its validation results) instead of silently orphaning the prior
+    // provenance — the builder's default drops it.
+    if (hasPriorManifest) {
+      await builder.addIngredient(
+        JSON.stringify({
+          title: "source asset",
+          relationship: "parentOf",
+          instance_id: PARENT_INGREDIENT_ID,
+        }),
+        input,
+      );
+    }
+
+    // Two passes. c2pa-rs assembles a claim in a fixed order that never puts
+    // the actions assertion first when a claim thumbnail or ingredient is
+    // present, and offers no hook between building the claim and embedding it
+    // (see c2pa/claim-order.ts). So the first pass signs with a random
+    // placeholder — no network call, it exists only to make the SDK lay the
+    // manifest store out — then the claim is permuted, signed for real, and
+    // both the claim and the placeholder are overwritten in the store.
+    //
+    // Every rewrite is length-preserving, so JUMBF box lengths, JPEG segment
+    // lengths and the hard binding stay valid; the hard binding covers the
+    // asset EXCLUDING the manifest store, so editing the store cannot
+    // invalidate it.
+    //
+    // Random, so the placeholder cannot collide with real store content and be
+    // spliced twice.
+    const placeholder = randomBytes(RESERVE_SIZE);
+    let builtClaim: Buffer | null = null;
     const output: { buffer: Buffer | null } = { buffer: null };
     // directCoseHandling: the Oprindo service returns a fully-formed
     // COSE_Sign1 padded to exactly RESERVE_SIZE. certs must be an array
     // even though the chain rides inside the returned COSE.
     await builder.signConfigAsync(
-      (claimBytes: Buffer) => signViaOprindo(claimBytes),
+      async (claimBytes: Buffer) => {
+        builtClaim = Buffer.from(claimBytes);
+        return placeholder;
+      },
       { alg: "es256", certs: [], reserveSize: RESERVE_SIZE, directCoseHandling: true },
-      { buffer: asset.buffer, mimeType: asset.mimeType },
+      input,
       output,
     );
-    if (!signResponse) throw new OprindoError("signing_failed", 502, "signer was not invoked");
-    if (!output.buffer) throw new OprindoError("signing_failed", 502, "no signed asset produced");
-    const r: SignResp = signResponse;
+    const staged = output.buffer;
+    const claim: Buffer | null = builtClaim;
+    if (!staged) throw new OprindoError("signing_failed", 502, "no signed asset produced");
+    if (!claim) {
+      throw new OprindoError("signing_failed", 502, "the SDK never presented a claim to sign");
+    }
 
+    const reordered = withActionsAssertionFirst(claim);
+    const cose = await signViaOprindo(reordered ?? claim);
+    if (!signResponse) throw new OprindoError("signing_failed", 502, "signer was not invoked");
+    if (cose.length !== RESERVE_SIZE) {
+      throw new OprindoError(
+        "signing_failed",
+        502,
+        `signing service returned ${cose.length}B, expected exactly ${RESERVE_SIZE}B`,
+      );
+    }
+
+    const fragments = manifestStoreFragments(staged, asset.mimeType);
+    if (fragments.length === 0) {
+      throw new OprindoError("signing_failed", 502, "no manifest store in the signed asset");
+    }
+    let store = readManifestStore(staged, fragments);
+    if (reordered) store = replaceInStore(store, claim, reordered);
+    store = replaceInStore(store, placeholder, cose);
+    const signed = writeManifestStore(staged, fragments, store, asset.mimeType);
+
+    const r: SignResp = signResponse;
     return {
-      asset: { buffer: output.buffer, mimeType: asset.mimeType },
+      asset: { buffer: signed, mimeType: asset.mimeType },
       trustState: r.trust_state,
       evidenceId: r.evidence_id,
       timestampIncluded: r.timestamp_included ?? false,
     };
   }
 
-  /** Verify locally (no network): parse and validate the embedded manifest. */
+  /**
+   * Verify locally (no network): parse and validate the embedded manifest.
+   *
+   * Runs with the C2PA Conformance Program CA and TSA trust lists loaded, so a
+   * signing credential that chains to a listed root reads as trusted and
+   * certificate validity is judged at the trusted timestamp rather than at
+   * "now". Without them every third-party asset reads back untrusted, and
+   * certificates that were valid when they signed read as expired.
+   */
   async verify(asset: Asset): Promise<VerifyResult> {
-    const reader = await Reader.fromAsset({ buffer: asset.buffer, mimeType: asset.mimeType });
+    // Reading untrusted media must not throw into the caller's pipeline:
+    // verifying arbitrary third-party assets is what this method is for, and a
+    // malformed manifest is a finding to report, not a crash. Reported under a
+    // namespaced code so it cannot be mistaken for a C2PA specification status.
+    let reader: Awaited<ReturnType<typeof Reader.fromAsset>> | null = null;
+    try {
+      reader = await Reader.fromAsset(
+        { buffer: asset.buffer, mimeType: asset.mimeType },
+        READER_SETTINGS,
+      );
+    } catch (err) {
+      return {
+        manifestPresent: true,
+        claimGenerator: null,
+        assertions: [],
+        validationStatus: [
+          { code: "oprindo.manifestUnreadable", explanation: (err as Error).message },
+        ],
+      };
+    }
     const am = reader?.getActive();
     if (!reader || !am) {
       return { manifestPresent: false, claimGenerator: null, assertions: [], validationStatus: [] };
