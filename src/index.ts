@@ -97,6 +97,7 @@ const PARENT_INGREDIENT_ID = "xmp:iid:oprindo-parent-ingredient";
 
 /** COSE_Sign1 is padded to exactly this by the signing service. */
 const RESERVE_SIZE = 30_000;
+const MAX_STILL_BYTES = 50 * 1024 * 1024;
 
 const sha256hex = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
@@ -112,7 +113,7 @@ function assetError({ buffer, mimeType }: Asset, enabled: boolean): OprindoError
   if (!enabled || (mimeType !== "image/webp" && mimeType !== "image/avif")) {
     return new OprindoError("unsupported_format", 0, "media type is unsupported or disabled");
   }
-  if (buffer.length > 50 * 1024 * 1024) {
+  if (buffer.length > MAX_STILL_BYTES) {
     return new OprindoError("asset_unreadable", 0, "image exceeds 50 MiB");
   }
   const dims = mimeType === "image/webp" ? webpDimensions(buffer) : avifDimensions(buffer);
@@ -134,6 +135,33 @@ async function readAsset(asset: Asset) {
     throw new Error("embedded C2PA store has no readable active manifest");
   }
   return reader;
+}
+
+async function validateOutput(asset: Asset, state: MarkResult["trustState"]): Promise<boolean> {
+  try {
+    const reader = await readAsset(asset);
+    if (!reader?.getActive()) return false;
+    const store = reader.json();
+    type Status = { code: string };
+    const results = store.validation_results as
+      | { activeManifest?: { success?: Status[]; failure?: Status[] } }
+      | undefined;
+    const active = results?.activeManifest;
+    const failures = active?.failure ?? [];
+    const codes = new Set(active?.success?.map(v => v.code));
+    const binding = asset.mimeType === "image/avif" ? "assertion.bmffHash.match" : "assertion.dataHash.match";
+    if (store.validation_state === "Invalid" || !codes.has("claimSignature.validated") || !codes.has(binding)) {
+      return false;
+    }
+    if (state === "trusted") {
+      return failures.length === 0 && codes.has("signingCredential.trusted") &&
+        codes.has("timeStamp.trusted") && codes.has("timeStamp.validated");
+    }
+    return (state === "sandbox" || state === "pre_conformance") &&
+      failures.every(v => v.code === "signingCredential.untrusted" || v.code === "timeStamp.untrusted");
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -288,7 +316,7 @@ export class Oprindo {
       }
       const resp = data as unknown as SignResp;
       signResponse = resp;
-      if (!resp.cose_sign1) {
+      if (typeof resp?.cose_sign1 !== "string" || !resp.cose_sign1) {
         throw new OprindoError("signing_failed", 502, "no COSE signature in response");
       }
       return Buffer.from(resp.cose_sign1, "base64");
@@ -355,6 +383,14 @@ export class Oprindo {
       throw new OprindoError("signing_failed", 502, "the SDK never presented a claim to sign");
     }
 
+    // The final COSE occupies exactly the placeholder's space.
+    if (asset.mimeType === "image/webp" || asset.mimeType === "image/avif") {
+      if (staged.length > MAX_STILL_BYTES) {
+        throw new OprindoError("payload_too_large", 0, "signed image exceeds 50 MiB");
+      }
+      const stagedError = assetError({ buffer: staged, mimeType: asset.mimeType }, this.extendedFormats);
+      if (stagedError) throw stagedError;
+    }
     const reordered = withActionsAssertionFirst(claim);
     // Locate the exact writable range before requesting a paid signature.
     const fragments = manifestStoreFragments(staged, asset.mimeType);
@@ -381,8 +417,13 @@ export class Oprindo {
     const signed = writeManifestStore(staged, fragments, store, asset.mimeType);
 
     const r: SignResp = signResponse;
+    const result = { buffer: signed, mimeType: asset.mimeType };
+    if ((r.trust_state === "trusted" && r.timestamp_included !== true) ||
+        !(await validateOutput(result, r.trust_state))) {
+      throw new OprindoError("signing_failed", 502, "the completed manifest did not validate");
+    }
     return {
-      asset: { buffer: signed, mimeType: asset.mimeType },
+      asset: result,
       trustState: r.trust_state,
       evidenceId: r.evidence_id,
       timestampIncluded: r.timestamp_included ?? false,

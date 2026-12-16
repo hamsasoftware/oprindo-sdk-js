@@ -9,15 +9,13 @@
  *   2. the actions assertion FIRST in `created_assertions`
  *   3. the inception action reflects origin (created de novo vs opened)
  *
- * The signing service is stubbed: these are properties of the claim the SDK
- * builds and permutes, not of the signature over it, and stubbing keeps the
- * suite offline. Signature validity is covered by the golden-file test in the
- * main Oprindo repo, which runs against a live signer.
+ * A throwaway signer exercises validation offline.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
-import { Reader } from "@contentauth/c2pa-node";
+import { localSigner } from "./local-signer.js";
+import { Builder, Reader } from "@contentauth/c2pa-node";
 import { Oprindo, OprindoError } from "../src/index.js";
 import { ALPHA_AVIF, FFMPEG_AVIF, TINY_AVIF } from "./avif-fixture.js";
 import { ALPHA_WEBP, LOSSLESS_WEBP, TINY_WEBP } from "./webp-fixture.js";
@@ -37,10 +35,15 @@ const TINY_JPEG = Buffer.from(
     "AAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==",
   "base64",
 );
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+  "base64",
+);
 
-/** Stub /v1/sign-claim: returns a correctly sized, structurally fake COSE. */
 function stubSigningService() {
   const real = globalThis.fetch;
+  const sign = localSigner();
+  const response = { sign, trusted: false };
   const claims: Buffer[] = [];
   const formats: string[] = [];
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -50,16 +53,16 @@ function stubSigningService() {
     formats.push(body.claim.format);
     return new Response(
       JSON.stringify({
-        cose_sign1: Buffer.alloc(RESERVE_SIZE, 0x5a).toString("base64"),
-        signature: "AA==",
-        trust_state: "pre_conformance",
+        cose_sign1: response.sign(claims.at(-1)!, RESERVE_SIZE).toString("base64"),
+        trust_state: response.trusted ? "trusted" :
+          String((init?.headers as Record<string, string>).authorization).includes("opr_test_") ? "sandbox" : "pre_conformance",
         evidence_id: "00000000-0000-4000-8000-000000000000",
-        timestamp_included: false,
+        timestamp_included: response.trusted,
       }),
       { status: 200, headers: { "content-type": "application/json" } },
     );
   }) as typeof fetch;
-  return { restore: () => void (globalThis.fetch = real), claims, formats };
+  return { restore: () => void (globalThis.fetch = real), claims, formats, response };
 }
 
 /** The active claim: the last CBOR box in the store carrying created_assertions. */
@@ -97,6 +100,71 @@ let stub: ReturnType<typeof stubSigningService>;
 before(() => void (stub = stubSigningService()));
 after(() => stub.restore());
 
+function corrupt(asset: { buffer: Buffer; mimeType: string }) {
+  const [span] = manifestStoreFragments(asset.buffer, asset.mimeType);
+  asset.buffer.fill(0, span!.start + 38, span!.end);
+}
+
+describe("completed output validation", () => {
+  const client = new Oprindo({ apiKey: "opr_live_test", baseUrl: "https://api.invalid", extendedFormats: true });
+  for (const [mimeType, buffer] of [
+    ["image/jpeg", TINY_JPEG], ["image/png", TINY_PNG], ["image/webp", TINY_WEBP], ["image/avif", TINY_AVIF],
+  ] as const) {
+    it(`rejects malformed COSE, mismatched signatures and false trust for ${mimeType}`, async () => {
+      const { sign } = stub.response;
+      const mark = () => client.mark({ buffer, mimeType }, { generator });
+      try {
+        stub.response.trusted = true;
+        stub.response.sign = () => Buffer.alloc(RESERVE_SIZE, 0x5a);
+        await assert.rejects(mark, { code: "signing_failed", status: 502 });
+        stub.response.sign = sign;
+        await assert.rejects(mark, { code: "signing_failed", status: 502 });
+        stub.response.trusted = false;
+        stub.response.sign = (_, size) => sign(Buffer.from("different claim"), size);
+        await assert.rejects(mark, { code: "signing_failed", status: 502 });
+      } finally {
+        Object.assign(stub.response, { sign, trusted: false });
+      }
+    });
+  }
+
+  it("validates PNG with the preview disabled", async () => {
+    const { asset } = await sdk.mark({ buffer: TINY_PNG, mimeType: "image/png" }, { generator });
+    assert.equal((await sdk.verify(asset)).manifestPresent, true);
+  });
+
+  it("requires a matching binding on the active manifest", async (t) => {
+    const original = Reader.fromAsset;
+    t.mock.method(Reader, "fromAsset", async (...args: Parameters<typeof original>) => {
+      const reader = await original(...args);
+      if (!reader) return reader;
+      return {
+        getActive: () => reader.getActive(),
+        json: () => ({
+          validation_state: "Valid",
+          validation_results: { activeManifest: { success: [
+            { code: "claimSignature.validated" }, { code: "assertion.dataHash.match" },
+          ] } },
+        }),
+      };
+    });
+    await assert.rejects(client.mark({ buffer: TINY_AVIF, mimeType: "image/avif" }, { generator }),
+      { code: "signing_failed" });
+  });
+
+  it("rejects a staged image over 50 MiB before calling the service", async (t) => {
+    const count = stub.claims.length;
+    const original = Builder.prototype.signConfigAsync;
+    t.mock.method(Builder.prototype, "signConfigAsync", async function (this: Builder, ...args: Parameters<typeof original>) {
+      await original.apply(this, args);
+      Object.assign(args[3]!, { buffer: Buffer.alloc(50 * 1024 * 1024 + 1) });
+    });
+    await assert.rejects(client.mark({ buffer: TINY_WEBP, mimeType: "image/webp" }, { generator }),
+      { code: "payload_too_large" });
+    assert.equal(stub.claims.length, count);
+  });
+});
+
 describe("still image preview", () => {
   const preview = new Oprindo({
     apiKey: "opr_test_local", baseUrl: "https://api.invalid", extendedFormats: true,
@@ -127,7 +195,10 @@ describe("still image preview", () => {
         mimeType === "image/avif" ? "c2pa.hash.bmff.v3" : "c2pa.hash.data",
       ]);
       assert.deepEqual(labels(claim, "gathered_assertions"), []);
-      // The fake COSE must be reported, never treated as an unsigned source.
+      const valid = await preview.verify(asset);
+      assert.match(valid.claimGenerator!, /oprindo-sandbox/);
+      assert.deepEqual(valid.validationStatus.map(v => v.code), ["signingCredential.untrusted"]);
+      corrupt(asset);
       const report = await preview.verify(asset);
       assert.equal(report.manifestPresent, true);
       assert.equal(report.validationStatus[0]?.code, "oprindo.manifestUnreadable");
@@ -208,9 +279,6 @@ describe("claim conformance", () => {
 });
 
 describe("inception action reflects origin", () => {
-  // Read from the claim's assertion REFERENCES rather than through verify():
-  // the stubbed COSE is not a real signature, so a conforming reader refuses to
-  // validate it — which is itself correct behaviour.
   it("defaults to c2pa.created for an asset with no prior manifest", async () => {
     const { asset } = await sdk.mark(
       { buffer: TINY_JPEG, mimeType: "image/jpeg" },
@@ -227,7 +295,7 @@ describe("inception action reflects origin", () => {
       { buffer: TINY_JPEG, mimeType: "image/jpeg" },
       { generator },
     );
-    // The stubbed COSE cannot validate; verify must still answer structurally.
+    corrupt(asset);
     const result = await sdk.verify(asset);
     assert.ok(
       result.validationStatus.some((v) => v.code === "oprindo.manifestUnreadable"),
@@ -257,13 +325,11 @@ describe("inception action reflects origin", () => {
   });
 
   it("refuses to mark an asset whose provenance cannot be read", async () => {
-    // Stub-signed output: a manifest is present but its COSE will not validate,
-    // so origin cannot be established. Failing OPEN here would assert
-    // c2pa.created over ingested content through the error path.
     const { asset } = await sdk.mark(
       { buffer: TINY_JPEG, mimeType: "image/jpeg" },
       { generator },
     );
+    corrupt(asset);
     await assert.rejects(
       () => sdk.mark(asset, { generator }),
       (e: OprindoError) => e.code === "asset_unreadable",
