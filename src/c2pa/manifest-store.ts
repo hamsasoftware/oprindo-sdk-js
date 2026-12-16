@@ -15,6 +15,9 @@
  * keeps every JUMBF box length, segment length and file offset valid.
  */
 
+import { avifFragments } from "./avif.js";
+import { webpFragments } from "./webp.js";
+
 /** A run of store bytes and where it lives in the asset. */
 export type StoreFragment = { start: number; end: number };
 
@@ -36,6 +39,8 @@ const PNG_C2PA_CHUNK = "caBX";
 export function manifestStoreFragments(asset: Buffer, mimeType: string): StoreFragment[] {
   if (mimeType === "image/jpeg") return jpegFragments(asset);
   if (mimeType === "image/png") return pngFragments(asset);
+  if (mimeType === "image/webp") return webpFragments(asset);
+  if (mimeType === "image/avif") return avifFragments(asset);
   throw new Error(`manifest-store: unsupported media type ${mimeType}`);
 }
 

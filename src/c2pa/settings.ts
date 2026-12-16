@@ -26,6 +26,7 @@ export const CREATED_ASSERTION_LABELS = [
   "c2pa.actions.v2",
   "c2pa.hash.data",
   "c2pa.hash.boxes",
+  "c2pa.hash.bmff.v3",
   "c2pa.thumbnail.claim",
   "c2pa.thumbnail.claim.jpeg",
   "c2pa.thumbnail.claim.png",

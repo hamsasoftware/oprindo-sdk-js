@@ -8,6 +8,8 @@ import {
   writeManifestStore,
 } from "./c2pa/manifest-store.js";
 import { BUILDER_SETTINGS, READER_SETTINGS } from "./c2pa/settings.js";
+import { avifDimensions } from "./c2pa/avif.js";
+import { webpDimensions } from "./c2pa/webp.js";
 
 /**
  * Oprindo TypeScript SDK — three verbs: mark, verify, evidence.
@@ -27,6 +29,8 @@ import { BUILDER_SETTINGS, READER_SETTINGS } from "./c2pa/settings.js";
 export interface OprindoConfig {
   apiKey: string;
   baseUrl?: string;
+  /** Preview of still WebP and AVIF. The signing service must also opt in. */
+  extendedFormats?: boolean;
 }
 
 export interface MarkAction {
@@ -65,7 +69,7 @@ export interface MarkOptions {
 
 export interface Asset {
   buffer: Buffer;
-  mimeType: "image/jpeg" | "image/png";
+  mimeType: "image/jpeg" | "image/png" | "image/webp" | "image/avif";
 }
 
 export interface MarkResult {
@@ -93,8 +97,72 @@ const PARENT_INGREDIENT_ID = "xmp:iid:oprindo-parent-ingredient";
 
 /** COSE_Sign1 is padded to exactly this by the signing service. */
 const RESERVE_SIZE = 30_000;
+const MAX_STILL_BYTES = 50 * 1024 * 1024;
 
 const sha256hex = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+
+// Match the worker's bounded still-image parsers before invoking native code.
+// Check the MIME value at runtime too, since plain JS callers have no TS guard.
+function assetError({ buffer, mimeType }: Asset, enabled: boolean): OprindoError | null {
+  if (mimeType === "image/jpeg" || mimeType === "image/png") {
+    const matches = mimeType === "image/jpeg"
+      ? buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+      : buffer.toString("hex", 0, 8) === "89504e470d0a1a0a";
+    return matches ? null : new OprindoError("asset_unreadable", 0, "media type mismatch");
+  }
+  if (!enabled || (mimeType !== "image/webp" && mimeType !== "image/avif")) {
+    return new OprindoError("unsupported_format", 0, "media type is unsupported or disabled");
+  }
+  if (buffer.length > MAX_STILL_BYTES) {
+    return new OprindoError("asset_unreadable", 0, "image exceeds 50 MiB");
+  }
+  const dims = mimeType === "image/webp" ? webpDimensions(buffer) : avifDimensions(buffer);
+  if (!dims || dims.width > 12000 || dims.height > 12000 || dims.width * dims.height > 50_000_000) {
+    return new OprindoError("asset_unreadable", 0, "invalid, oversized or unsupported still image");
+  }
+  return null;
+}
+
+async function readAsset(asset: Asset) {
+  const reader = await Reader.fromAsset(asset, READER_SETTINGS);
+  // The reader can report an absent manifest when all it received was an
+  // unreadable store. Never replace pre-existing provenance with a fresh claim.
+  if (
+    (asset.mimeType === "image/webp" || asset.mimeType === "image/avif") &&
+    !reader?.getActive() &&
+    manifestStoreFragments(asset.buffer, asset.mimeType).length
+  ) {
+    throw new Error("embedded C2PA store has no readable active manifest");
+  }
+  return reader;
+}
+
+async function validateOutput(asset: Asset, state: MarkResult["trustState"]): Promise<boolean> {
+  try {
+    const reader = await readAsset(asset);
+    if (!reader?.getActive()) return false;
+    const store = reader.json();
+    type Status = { code: string };
+    const results = store.validation_results as
+      | { activeManifest?: { success?: Status[]; failure?: Status[] } }
+      | undefined;
+    const active = results?.activeManifest;
+    const failures = active?.failure ?? [];
+    const codes = new Set(active?.success?.map(v => v.code));
+    const binding = asset.mimeType === "image/avif" ? "assertion.bmffHash.match" : "assertion.dataHash.match";
+    if (store.validation_state === "Invalid" || !codes.has("claimSignature.validated") || !codes.has(binding)) {
+      return false;
+    }
+    if (state === "trusted") {
+      return failures.length === 0 && codes.has("signingCredential.trusted") &&
+        codes.has("timeStamp.trusted") && codes.has("timeStamp.validated");
+    }
+    return (state === "sandbox" || state === "pre_conformance") &&
+      failures.every(v => v.code === "signingCredential.untrusted" || v.code === "timeStamp.untrusted");
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The inception action for an asset, chosen by what the asset actually is.
@@ -157,9 +225,11 @@ function resolveActions(
 export class Oprindo {
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly extendedFormats: boolean;
 
   constructor(config: OprindoConfig) {
     this.apiKey = config.apiKey;
+    this.extendedFormats = config.extendedFormats === true;
     this.baseUrl = (config.baseUrl ?? "https://api.oprindo.com").replace(/\/$/, "");
   }
 
@@ -168,6 +238,8 @@ export class Oprindo {
    * embed. Media bytes stay local; only the claim is transmitted.
    */
   async mark(asset: Asset, opts: MarkOptions): Promise<MarkResult> {
+    const error = assetError(asset, this.extendedFormats);
+    if (error) throw error;
     const input = { buffer: asset.buffer, mimeType: asset.mimeType };
     // Whether the input already carries provenance decides both that a parentOf
     // ingredient is added and that c2pa.opened can name it, so it is settled
@@ -179,7 +251,7 @@ export class Oprindo {
     // rule exists to prevent, reintroduced through an error path. Refuse instead.
     let hasPriorManifest: boolean;
     try {
-      hasPriorManifest = (await Reader.fromAsset(input, READER_SETTINGS)) !== null;
+      hasPriorManifest = (await readAsset(input)) !== null;
     } catch (err) {
       throw new OprindoError(
         "asset_unreadable",
@@ -244,7 +316,7 @@ export class Oprindo {
       }
       const resp = data as unknown as SignResp;
       signResponse = resp;
-      if (!resp.cose_sign1) {
+      if (typeof resp?.cose_sign1 !== "string" || !resp.cose_sign1) {
         throw new OprindoError("signing_failed", 502, "no COSE signature in response");
       }
       return Buffer.from(resp.cose_sign1, "base64");
@@ -311,7 +383,26 @@ export class Oprindo {
       throw new OprindoError("signing_failed", 502, "the SDK never presented a claim to sign");
     }
 
+    // The final COSE occupies exactly the placeholder's space.
+    if (asset.mimeType === "image/webp" || asset.mimeType === "image/avif") {
+      if (staged.length > MAX_STILL_BYTES) {
+        throw new OprindoError("payload_too_large", 0, "signed image exceeds 50 MiB");
+      }
+      const stagedError = assetError({ buffer: staged, mimeType: asset.mimeType }, this.extendedFormats);
+      if (stagedError) throw stagedError;
+    }
     const reordered = withActionsAssertionFirst(claim);
+    // Locate the exact writable range before requesting a paid signature.
+    const fragments = manifestStoreFragments(staged, asset.mimeType);
+    if (fragments.length === 0) {
+      throw new OprindoError("signing_failed", 502, "no manifest store in the signed asset");
+    }
+    let store = readManifestStore(staged, fragments);
+    if (reordered) store = replaceInStore(store, claim, reordered);
+    const position = store.indexOf(placeholder);
+    if (position < 0 || store.indexOf(placeholder, position + 1) !== -1) {
+      throw new OprindoError("signing_failed", 502, "missing or ambiguous COSE placeholder");
+    }
     const cose = await signViaOprindo(reordered ?? claim);
     if (!signResponse) throw new OprindoError("signing_failed", 502, "signer was not invoked");
     if (cose.length !== RESERVE_SIZE) {
@@ -322,18 +413,17 @@ export class Oprindo {
       );
     }
 
-    const fragments = manifestStoreFragments(staged, asset.mimeType);
-    if (fragments.length === 0) {
-      throw new OprindoError("signing_failed", 502, "no manifest store in the signed asset");
-    }
-    let store = readManifestStore(staged, fragments);
-    if (reordered) store = replaceInStore(store, claim, reordered);
-    store = replaceInStore(store, placeholder, cose);
+    cose.copy(store, position);
     const signed = writeManifestStore(staged, fragments, store, asset.mimeType);
 
     const r: SignResp = signResponse;
+    const result = { buffer: signed, mimeType: asset.mimeType };
+    if ((r.trust_state === "trusted" && r.timestamp_included !== true) ||
+        !(await validateOutput(result, r.trust_state))) {
+      throw new OprindoError("signing_failed", 502, "the completed manifest did not validate");
+    }
     return {
-      asset: { buffer: signed, mimeType: asset.mimeType },
+      asset: result,
       trustState: r.trust_state,
       evidenceId: r.evidence_id,
       timestampIncluded: r.timestamp_included ?? false,
@@ -350,16 +440,24 @@ export class Oprindo {
    * certificates that were valid when they signed read as expired.
    */
   async verify(asset: Asset): Promise<VerifyResult> {
+    const error = assetError(asset, this.extendedFormats);
+    if (error) {
+      const code = error.code === "unsupported_format"
+        ? "oprindo.unsupportedFormat" : "oprindo.assetUnreadable";
+      return {
+        manifestPresent: false,
+        claimGenerator: null,
+        assertions: [],
+        validationStatus: [{ code, explanation: error.message }],
+      };
+    }
     // Reading untrusted media must not throw into the caller's pipeline:
     // verifying arbitrary third-party assets is what this method is for, and a
     // malformed manifest is a finding to report, not a crash. Reported under a
     // namespaced code so it cannot be mistaken for a C2PA specification status.
     let reader: Awaited<ReturnType<typeof Reader.fromAsset>> | null = null;
     try {
-      reader = await Reader.fromAsset(
-        { buffer: asset.buffer, mimeType: asset.mimeType },
-        READER_SETTINGS,
-      );
+      reader = await readAsset({ buffer: asset.buffer, mimeType: asset.mimeType });
     } catch (err) {
       return {
         manifestPresent: true,
