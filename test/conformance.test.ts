@@ -17,7 +17,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
+import { Reader } from "@contentauth/c2pa-node";
 import { Oprindo, OprindoError } from "../src/index.js";
+import { ALPHA_AVIF, FFMPEG_AVIF, TINY_AVIF } from "./avif-fixture.js";
+import { ALPHA_WEBP, LOSSLESS_WEBP, TINY_WEBP } from "./webp-fixture.js";
 import {
   arrayElementSpans,
   mapValueSpans,
@@ -36,12 +39,15 @@ const TINY_JPEG = Buffer.from(
 );
 
 /** Stub /v1/sign-claim: returns a correctly sized, structurally fake COSE. */
-function stubSigningService(): { restore: () => void; claims: Buffer[] } {
+function stubSigningService() {
   const real = globalThis.fetch;
   const claims: Buffer[] = [];
+  const formats: string[] = [];
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body ?? "{}")) as { claim_bytes_b64?: string };
-    if (body.claim_bytes_b64) claims.push(Buffer.from(body.claim_bytes_b64, "base64"));
+    assert.equal(url, "https://api.invalid/v1/sign-claim");
+    const body = JSON.parse(String(init?.body)) as { claim_bytes_b64: string; claim: { format: string } };
+    claims.push(Buffer.from(body.claim_bytes_b64, "base64"));
+    formats.push(body.claim.format);
     return new Response(
       JSON.stringify({
         cose_sign1: Buffer.alloc(RESERVE_SIZE, 0x5a).toString("base64"),
@@ -53,7 +59,7 @@ function stubSigningService(): { restore: () => void; claims: Buffer[] } {
       { status: 200, headers: { "content-type": "application/json" } },
     );
   }) as typeof fetch;
-  return { restore: () => void (globalThis.fetch = real), claims };
+  return { restore: () => void (globalThis.fetch = real), claims, formats };
 }
 
 /** The active claim: the last CBOR box in the store carrying created_assertions. */
@@ -90,6 +96,84 @@ let stub: ReturnType<typeof stubSigningService>;
 
 before(() => void (stub = stubSigningService()));
 after(() => stub.restore());
+
+describe("still image preview", () => {
+  const preview = new Oprindo({
+    apiKey: "opr_test_local", baseUrl: "https://api.invalid", extendedFormats: true,
+  });
+  for (const [variant, mimeType, buffer] of [
+    ["lossy WebP", "image/webp", TINY_WEBP],
+    ["lossless WebP", "image/webp", LOSSLESS_WEBP],
+    ["transparent WebP", "image/webp", ALPHA_WEBP],
+    ["AVIF", "image/avif", TINY_AVIF],
+    ["transparent AVIF", "image/avif", ALPHA_AVIF],
+    ["full AV1 sequence header", "image/avif", FFMPEG_AVIF],
+  ] as const) {
+    it(`requires opt-in and embeds the exact signed claim in ${variant}`, async () => {
+      const before = stub.claims.length;
+      const input = { buffer, mimeType };
+      await assert.rejects(sdk.mark(input, { generator }), { code: "unsupported_format" });
+      assert.equal((await sdk.verify(input)).validationStatus[0]?.code, "oprindo.unsupportedFormat");
+      assert.equal(stub.claims.length, before);
+      assert.deepEqual((await preview.verify(input)).validationStatus, []);
+      const { asset } = await preview.mark(input, { generator });
+      assert.equal(asset.mimeType, mimeType);
+      assert.equal(stub.formats[before], mimeType);
+      const claim = activeClaim(asset.buffer, mimeType);
+      assert.deepEqual(claim, stub.claims[before]);
+      const created = labels(claim, "created_assertions");
+      assert.match(created[0] ?? "", /^c2pa\.actions(\.v\d+)?$/);
+      assert.deepEqual(created.filter((l) => l.startsWith("c2pa.hash.")), [
+        mimeType === "image/avif" ? "c2pa.hash.bmff.v3" : "c2pa.hash.data",
+      ]);
+      assert.deepEqual(labels(claim, "gathered_assertions"), []);
+      // The fake COSE must be reported, never treated as an unsigned source.
+      const report = await preview.verify(asset);
+      assert.equal(report.manifestPresent, true);
+      assert.equal(report.validationStatus[0]?.code, "oprindo.manifestUnreadable");
+      await assert.rejects(preview.mark(asset, { generator }), { code: "asset_unreadable" });
+      assert.equal(stub.claims.length, before + 1);
+    });
+  }
+
+  it("refuses to assert creation if the reader misses an embedded store", async (t) => {
+    const assets = await Promise.all([
+      preview.mark({ buffer: TINY_WEBP, mimeType: "image/webp" }, { generator }),
+      preview.mark({ buffer: TINY_AVIF, mimeType: "image/avif" }, { generator }),
+    ]);
+    const before = stub.claims.length;
+    t.mock.method(Reader, "fromAsset", async () => null);
+    for (const { asset } of assets) {
+      const report = await preview.verify(asset);
+      assert.equal(report.manifestPresent, true);
+      assert.equal(report.validationStatus[0]?.code, "oprindo.manifestUnreadable");
+      await assert.rejects(preview.mark(asset, { generator }), { code: "asset_unreadable" });
+    }
+    assert.equal(stub.claims.length, before);
+  });
+
+  it("blocks malformed, animated, mismatched and oversized media before a signing request", async () => {
+    const before = stub.claims.length;
+    const animated = Buffer.from(ALPHA_WEBP);
+    animated[20] = animated[20]! | 2;
+    const sequence = Buffer.from(TINY_AVIF);
+    sequence.write("avis", 8);
+    const oversized = Buffer.from(TINY_WEBP);
+    oversized.writeUInt16LE(12001, 26);
+    for (const [mimeType, buffer] of [
+      ["image/webp", TINY_AVIF], ["image/avif", TINY_WEBP],
+      ["image/jpeg", TINY_WEBP], ["image/png", TINY_AVIF],
+      ["image/webp", animated], ["image/avif", sequence],
+      ["image/webp", oversized], ["image/avif", TINY_AVIF.subarray(0, -1)],
+    ] as const) {
+      const input = { mimeType, buffer };
+      await assert.rejects(preview.mark(input, { generator }), { code: "asset_unreadable" });
+      const status = (await preview.verify(input)).validationStatus;
+      assert.equal(status[0]?.code, "oprindo.assetUnreadable");
+    }
+    assert.equal(stub.claims.length, before);
+  });
+});
 
 describe("claim conformance", () => {
   it("puts every assertion in created_assertions and leaves gathered empty", async () => {

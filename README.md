@@ -37,6 +37,46 @@ Every signature carries an explicit trust state (`sandbox`, `pre_conformance`, o
 `trusted`) — the SDK and API never blur them. Sandbox (test-key) signatures carry a
 visible sandbox marker in the manifest's generator info.
 
+### Preview in this checkout — still WebP and AVIF
+
+The preview requires this source build and a test API with both formats
+enabled. Published SDK 1.0.0 and the existing Oprindo conformance record
+cover JPEG and PNG. Run `npm ci` and `npm run build` on Node 22 or later.
+Save this example as `preview.mjs` alongside `dist/` and supply a local
+test endpoint and sandbox key.
+
+```js
+import { Oprindo } from "./dist/index.js";
+import { readFile, writeFile } from "node:fs/promises";
+
+const baseUrl = process.env.OPRINDO_PREVIEW_API;
+const apiKey = process.env.OPRINDO_API_KEY;
+if (!baseUrl || !apiKey?.startsWith("opr_test_")) {
+  throw new Error("Set a preview API endpoint and sandbox key");
+}
+const client = new Oprindo({ apiKey, baseUrl, extendedFormats: true });
+for (const ext of ["webp", "avif"]) {
+  const buffer = await readFile(`sample.${ext}`);
+  const result = await client.mark(
+    { buffer, mimeType: `image/${ext}` },
+    { generator: { name: "Preview", version: "1.0.0" } },
+  );
+  if (result.trustState !== "sandbox") throw new Error("Expected a sandbox result");
+  const report = await client.verify(result.asset);
+  console.log(ext, report.manifestPresent, report.validationStatus);
+  await writeFile(`sample.marked.${ext}`, result.asset.buffer);
+}
+```
+
+Both methods require explicit opt-in for these formats. The preview accepts
+lossy, lossless and transparent WebP and single-frame AVIF with one local
+extent per image item and optional alpha. It excludes animations, AVIF
+grids, sequences and auxiliary Merkle boxes. Input limits are 50 MiB,
+12,000 pixels per side and 50 megapixels. Check `validationStatus` even
+when `manifestPresent` is false. A disabled format yields
+`oprindo.unsupportedFormat` and a failed header check yields
+`oprindo.assetUnreadable`.
+
 ### Provenance actions
 
 Omit `actions` and the SDK inspects the asset and picks the correct inception
@@ -74,9 +114,9 @@ verifying untrusted third-party media cannot crash your pipeline.
 
 ## Conformance
 
-Output conforms to the requirements the C2PA Conformance Program assessed
-Oprindo against (record `019fa058-c512-7f87-a214-4d8cfbda73ce`, Generator
-Product, Assurance Level 1):
+The existing Oprindo assessment applies to JPEG and PNG (record
+`019fa058-c512-7f87-a214-4d8cfbda73ce`, Generator Product, Assurance
+Level 1). The SDK applies these controls to both assessed and preview formats.
 
 - every assertion in the claim's `created_assertions`, with `gathered_assertions`
   empty;
