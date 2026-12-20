@@ -7,6 +7,7 @@ import {
   replaceInStore,
   writeManifestStore,
 } from "./c2pa/manifest-store.js";
+import { mapValueSpans, readTextString } from "./c2pa/cbor-span.js";
 import { BUILDER_SETTINGS, READER_SETTINGS } from "./c2pa/settings.js";
 import { avifDimensions } from "./c2pa/avif.js";
 import { webpDimensions } from "./c2pa/webp.js";
@@ -29,7 +30,7 @@ import { webpDimensions } from "./c2pa/webp.js";
 export interface OprindoConfig {
   apiKey: string;
   baseUrl?: string;
-  /** Preview of still WebP and AVIF. The signing service must also opt in. */
+  /** Set to false to restrict marking and verification to JPEG and PNG. */
   extendedFormats?: boolean;
 }
 
@@ -89,11 +90,8 @@ export interface VerifyResult {
 const TRAINED_ALGORITHMIC_MEDIA =
   "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia";
 
-/**
- * Instance id given to the parent ingredient, so the inception action can name
- * what it opened. Any stable value works; it only has to match on both sides.
- */
-const PARENT_INGREDIENT_ID = "xmp:iid:oprindo-parent-ingredient";
+// The builder resolves this local label while preserving or generating the parent's ID.
+const PARENT_INGREDIENT_LABEL = "oprindo-parent";
 
 /** COSE_Sign1 is padded to exactly this by the signing service. */
 const RESERVE_SIZE = 30_000;
@@ -218,7 +216,7 @@ function resolveActions(
         "c2pa.opened requested but this asset carries no prior manifest to open",
       );
     }
-    return { ...action, parameters: { ingredientIds: [PARENT_INGREDIENT_ID] } };
+    return { ...action, parameters: { ingredientIds: [PARENT_INGREDIENT_LABEL] } };
   });
 }
 
@@ -229,7 +227,7 @@ export class Oprindo {
 
   constructor(config: OprindoConfig) {
     this.apiKey = config.apiKey;
-    this.extendedFormats = config.extendedFormats === true;
+    this.extendedFormats = config.extendedFormats === undefined || config.extendedFormats === true;
     this.baseUrl = (config.baseUrl ?? "https://api.oprindo.com").replace(/\/$/, "");
   }
 
@@ -285,11 +283,14 @@ export class Oprindo {
     let signResponse: SignResp | null = null;
 
     const signViaOprindo = async (toBeSigned: Buffer): Promise<Buffer> => {
+      const field = mapValueSpans(toBeSigned, 0).get("instanceID");
+      const instanceId = field && readTextString(toBeSigned, field.start);
+      if (!instanceId) throw new OprindoError("signing_failed", 0, "missing claim instance ID");
       const body = {
         reserve_size: RESERVE_SIZE,
         claim: {
           claim_version: 1,
-          instance_id: `xmp:iid:${sha256hex(asset.buffer).slice(0, 32)}`,
+          instance_id: instanceId,
           format: asset.mimeType,
           ...(opts.title ? { title: opts.title } : {}),
           claim_generator_info: generator,
@@ -327,7 +328,12 @@ export class Oprindo {
         claim_generator_info: [{ name: generator.name, version: generator.version }],
         format: asset.mimeType,
         ...(opts.title ? { title: opts.title } : {}),
-        assertions: [{ label: "c2pa.actions", data: { actions } }],
+        assertions: [{ label: "c2pa.actions", data: {
+          allActionsIncluded: false,
+          actions: actions.map(({ softwareAgent, ...action }) => ({
+            ...action, ...(softwareAgent?.trim() ? { softwareAgent: { name: softwareAgent } } : {}),
+          })),
+        } }],
       } as Parameters<typeof Builder.withJson>[0],
       BUILDER_SETTINGS,
     );
@@ -340,7 +346,7 @@ export class Oprindo {
         JSON.stringify({
           title: "source asset",
           relationship: "parentOf",
-          instance_id: PARENT_INGREDIENT_ID,
+          label: PARENT_INGREDIENT_LABEL,
         }),
         input,
       );

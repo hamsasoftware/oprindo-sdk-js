@@ -58,6 +58,7 @@ const TRUST_SETTINGS = {
     trust_anchors: `${C2PA_TRUST_LIST}\n${C2PA_TSA_TRUST_LIST}`,
   },
   verify: {
+    remote_manifest_fetch: false,
     verify_trust: true,
     verify_timestamp_trust: true,
   },
