@@ -1,6 +1,6 @@
 {
   "name": "@oprindo/sdk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
@@ -21,7 +21,7 @@
   "description": "Oprindo SDK — C2PA signing identity and implementation evidence for generative-AI providers. Content-local by default.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hexrift/oprindo-sdk-js.git"
+    "url": "git+https://github.com/hamsasoftware/oprindo-sdk-js.git"
   },
   "homepage": "https://oprindo.com",
   "keywords": [
@@ -43,7 +43,7 @@
     "node": ">=20"
   },
   "author": "Hamsa Software Ltd (https://oprindo.com)",
-  "bugs": "https://github.com/hexrift/oprindo-sdk-js/issues",
+  "bugs": "https://github.com/hamsasoftware/oprindo-sdk-js/issues",
   "publishConfig": {
     "access": "public"
   },

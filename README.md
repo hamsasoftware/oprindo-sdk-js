@@ -12,7 +12,7 @@ metadata and hashes. **Your media bytes never leave your process in this mode.**
 ## Install
 
 ```sh
-npm install @oprindo/sdk
+npm install "@oprindo/sdk@^1.1.0"
 ```
 
 ## Mark
@@ -37,29 +37,24 @@ Every signature carries an explicit trust state (`sandbox`, `pre_conformance`, o
 `trusted`) — the SDK and API never blur them. Sandbox (test-key) signatures carry a
 visible sandbox marker in the manifest's generator info.
 
-### Preview in this checkout — still WebP and AVIF
+### Still WebP and AVIF
 
-The preview requires this source build and a test API with both formats
-enabled. Published SDK 1.0.0 and the existing Oprindo conformance record
-cover JPEG and PNG. Run `npm ci` and `npm run build` on Node 22 or later.
-Save this example as `preview.mjs` alongside `dist/` and supply a local
-test endpoint and sandbox key.
+Version 1.1.0 enables all four formats by default. Use `extendedFormats: false`
+to limit a client to JPEG and PNG. To try the new formats with a sandbox key,
+save this as `mark.mjs` and run `node mark.mjs`.
 
 ```js
-import { Oprindo } from "./dist/index.js";
+import { Oprindo } from "@oprindo/sdk";
 import { readFile, writeFile } from "node:fs/promises";
 
-const baseUrl = process.env.OPRINDO_PREVIEW_API;
 const apiKey = process.env.OPRINDO_API_KEY;
-if (!baseUrl || !apiKey?.startsWith("opr_test_")) {
-  throw new Error("Set a preview API endpoint and sandbox key");
-}
-const client = new Oprindo({ apiKey, baseUrl, extendedFormats: true });
+if (!apiKey?.startsWith("opr_test_")) throw new Error("Set a sandbox API key");
+const client = new Oprindo({ apiKey });
 for (const ext of ["webp", "avif"]) {
   const buffer = await readFile(`sample.${ext}`);
   const result = await client.mark(
     { buffer, mimeType: `image/${ext}` },
-    { generator: { name: "Preview", version: "1.0.0" } },
+    { generator: { name: "Sandbox demo", version: "1.0.0" } },
   );
   if (result.trustState !== "sandbox") throw new Error("Expected a sandbox result");
   const report = await client.verify(result.asset);
@@ -68,7 +63,7 @@ for (const ext of ["webp", "avif"]) {
 }
 ```
 
-Both methods require explicit opt-in for these formats. The preview accepts
+The SDK accepts
 lossy, lossless and transparent WebP and single-frame AVIF with one local
 extent per image item and optional alpha. It excludes animations, AVIF
 grids, sequences and auxiliary Merkle boxes. Inputs and signed files must fit
@@ -118,9 +113,13 @@ verifying untrusted third-party media cannot crash your pipeline.
 
 ## Conformance
 
-The existing Oprindo assessment applies to JPEG and PNG (record
-`019fa058-c512-7f87-a214-4d8cfbda73ce`, Generator Product, Assurance
-Level 1). The SDK applies these controls to both assessed and preview formats.
+The hosted Oprindo 1.1.0 service is listed as a Generator Product at Assurance
+Level 1 in the [C2PA Conforming Products List](https://spec.c2pa.org/conformance-explorer/)
+under record `01a28171-10ad-729f-9d5f-7336a9b94b80`. The assessment covers generation
+and validation of embedded credentials in JPEG, PNG, still WebP and single-image
+AVIF. It applies to the hosted backend. This SDK has no separate certification.
+
+For content-local marking the SDK applies the following controls.
 
 - every assertion in the claim's `created_assertions`, with `gathered_assertions`
   empty;

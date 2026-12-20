@@ -48,8 +48,10 @@ function stubSigningService() {
   const formats: string[] = [];
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     assert.equal(url, "https://api.invalid/v1/sign-claim");
-    const body = JSON.parse(String(init?.body)) as { claim_bytes_b64: string; claim: { format: string } };
+    const body = JSON.parse(String(init?.body)) as { claim_bytes_b64: string; claim: { format: string; instance_id: string } };
     claims.push(Buffer.from(body.claim_bytes_b64, "base64"));
+    const bytes = claims.at(-1)!;
+    assert.equal(body.claim.instance_id, readTextString(bytes, mapValueSpans(bytes, 0).get("instanceID")!.start));
     formats.push(body.claim.format);
     return new Response(
       JSON.stringify({
@@ -128,7 +130,7 @@ describe("completed output validation", () => {
     });
   }
 
-  it("validates PNG with the preview disabled", async () => {
+  it("validates PNG with the default settings", async () => {
     const { asset } = await sdk.mark({ buffer: TINY_PNG, mimeType: "image/png" }, { generator });
     assert.equal((await sdk.verify(asset)).manifestPresent, true);
   });
@@ -165,9 +167,10 @@ describe("completed output validation", () => {
   });
 });
 
-describe("still image preview", () => {
-  const preview = new Oprindo({
-    apiKey: "opr_test_local", baseUrl: "https://api.invalid", extendedFormats: true,
+describe("still WebP and AVIF", () => {
+  const stills = new Oprindo({ apiKey: "opr_test_local", baseUrl: "https://api.invalid" });
+  const restricted = new Oprindo({
+    apiKey: "opr_test_local", baseUrl: "https://api.invalid", extendedFormats: false,
   });
   for (const [variant, mimeType, buffer] of [
     ["lossy WebP", "image/webp", TINY_WEBP],
@@ -177,14 +180,14 @@ describe("still image preview", () => {
     ["transparent AVIF", "image/avif", ALPHA_AVIF],
     ["full AV1 sequence header", "image/avif", FFMPEG_AVIF],
   ] as const) {
-    it(`requires opt-in and embeds the exact signed claim in ${variant}`, async () => {
+    it(`respects opt-out and by default embeds the exact signed claim in ${variant}`, async () => {
       const before = stub.claims.length;
       const input = { buffer, mimeType };
-      await assert.rejects(sdk.mark(input, { generator }), { code: "unsupported_format" });
-      assert.equal((await sdk.verify(input)).validationStatus[0]?.code, "oprindo.unsupportedFormat");
+      await assert.rejects(restricted.mark(input, { generator }), { code: "unsupported_format" });
+      assert.equal((await restricted.verify(input)).validationStatus[0]?.code, "oprindo.unsupportedFormat");
       assert.equal(stub.claims.length, before);
-      assert.deepEqual((await preview.verify(input)).validationStatus, []);
-      const { asset } = await preview.mark(input, { generator });
+      assert.deepEqual((await stills.verify(input)).validationStatus, []);
+      const { asset } = await stills.mark(input, { generator });
       assert.equal(asset.mimeType, mimeType);
       assert.equal(stub.formats[before], mimeType);
       const claim = activeClaim(asset.buffer, mimeType);
@@ -195,30 +198,30 @@ describe("still image preview", () => {
         mimeType === "image/avif" ? "c2pa.hash.bmff.v3" : "c2pa.hash.data",
       ]);
       assert.deepEqual(labels(claim, "gathered_assertions"), []);
-      const valid = await preview.verify(asset);
+      const valid = await stills.verify(asset);
       assert.match(valid.claimGenerator!, /oprindo-sandbox/);
       assert.deepEqual(valid.validationStatus.map(v => v.code), ["signingCredential.untrusted"]);
       corrupt(asset);
-      const report = await preview.verify(asset);
+      const report = await stills.verify(asset);
       assert.equal(report.manifestPresent, true);
       assert.equal(report.validationStatus[0]?.code, "oprindo.manifestUnreadable");
-      await assert.rejects(preview.mark(asset, { generator }), { code: "asset_unreadable" });
+      await assert.rejects(stills.mark(asset, { generator }), { code: "asset_unreadable" });
       assert.equal(stub.claims.length, before + 1);
     });
   }
 
   it("refuses to assert creation if the reader misses an embedded store", async (t) => {
     const assets = await Promise.all([
-      preview.mark({ buffer: TINY_WEBP, mimeType: "image/webp" }, { generator }),
-      preview.mark({ buffer: TINY_AVIF, mimeType: "image/avif" }, { generator }),
+      stills.mark({ buffer: TINY_WEBP, mimeType: "image/webp" }, { generator }),
+      stills.mark({ buffer: TINY_AVIF, mimeType: "image/avif" }, { generator }),
     ]);
     const before = stub.claims.length;
     t.mock.method(Reader, "fromAsset", async () => null);
     for (const { asset } of assets) {
-      const report = await preview.verify(asset);
+      const report = await stills.verify(asset);
       assert.equal(report.manifestPresent, true);
       assert.equal(report.validationStatus[0]?.code, "oprindo.manifestUnreadable");
-      await assert.rejects(preview.mark(asset, { generator }), { code: "asset_unreadable" });
+      await assert.rejects(stills.mark(asset, { generator }), { code: "asset_unreadable" });
     }
     assert.equal(stub.claims.length, before);
   });
@@ -238,8 +241,8 @@ describe("still image preview", () => {
       ["image/webp", oversized], ["image/avif", TINY_AVIF.subarray(0, -1)],
     ] as const) {
       const input = { mimeType, buffer };
-      await assert.rejects(preview.mark(input, { generator }), { code: "asset_unreadable" });
-      const status = (await preview.verify(input)).validationStatus;
+      await assert.rejects(stills.mark(input, { generator }), { code: "asset_unreadable" });
+      const status = (await stills.verify(input)).validationStatus;
       assert.equal(status[0]?.code, "oprindo.assetUnreadable");
     }
     assert.equal(stub.claims.length, before);
@@ -301,6 +304,29 @@ describe("inception action reflects origin", () => {
       result.validationStatus.some((v) => v.code === "oprindo.manifestUnreadable"),
       `expected an unreadable-manifest status, got ${JSON.stringify(result.validationStatus)}`,
     );
+  });
+
+  it("keeps separate parents linked to their own opened actions", async () => {
+    const ids = new Set<string>();
+    for (const [mimeType, buffer] of [
+      ["image/jpeg", TINY_JPEG], ["image/png", TINY_PNG], ["image/webp", TINY_WEBP], ["image/avif", TINY_AVIF],
+    ] as const) {
+      const parent = await sdk.mark({ buffer, mimeType }, { generator });
+      const child = await sdk.mark(parent.asset, {
+        generator, actions: [{ action: "c2pa.opened", softwareAgent: generator.name }],
+      });
+      const active = (await Reader.fromAsset(child.asset))!.getActive()!;
+      const id = active.ingredients?.[0]?.instance_id;
+      assert.ok(id && !ids.has(id));
+      ids.add(id);
+      const data = active.assertions?.find((a: { label: string }) => a.label.startsWith("c2pa.actions"))?.data as {
+        allActionsIncluded: boolean;
+        actions: { softwareAgent: { name: string }; parameters: { ingredients: unknown[] } }[];
+      };
+      assert.equal(data.allActionsIncluded, false);
+      assert.equal(data.actions[0]!.softwareAgent.name, generator.name);
+      assert.equal(data.actions[0]!.parameters.ingredients.length, 1);
+    }
   });
 
   // The case the conformance assessor challenged: content this product did not
