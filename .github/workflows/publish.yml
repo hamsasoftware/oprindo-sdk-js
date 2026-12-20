@@ -1,25 +1,77 @@
 name: publish
-# Tag v* to publish to npm (requires the NPM_TOKEN repository secret —
-# a granular access token with read/write on the @oprindo scope).
+# npm trusted publisher for @oprindo/sdk: hamsasoftware/oprindo-sdk-js,
+# publish.yml, no environment. Only the publish job can request OIDC tokens.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Retry an existing release from main, e.g. 1.1.0"
+        required: true
+        type: string
 permissions:
   contents: read
-  id-token: write # npm provenance
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
 jobs:
-  publish:
+  build:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: 22
-          registry-url: "https://registry.npmjs.org"
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Require a matching version and tagged source
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          [[ "$(node -p "require('./package.json').name")" == '@oprindo/sdk' ]]
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/v$version" ]]
+          else
+            [[ "$REQUESTED" == "$version" ]]
+            # A registry retry may update the instructions or release workflow,
+            # but must never publish changed SDK code under an existing tag.
+            git diff --exit-code --quiet "refs/tags/v$version" HEAD -- . \
+              ':(exclude)README.md' ':(exclude).github/workflows'
+          fi
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - run: npm publish --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - run: npm pack --ignore-scripts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: oprindo-sdk-*.tgz
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+      - name: Publish the tested archive using GitHub OIDC
+        run: |
+          set -euo pipefail
+          packages=(oprindo-sdk-*.tgz)
+          [[ ${#packages[@]} == 1 && -f "${packages[0]}" ]]
+          npm publish "./${packages[0]}" --access public --provenance --ignore-scripts
