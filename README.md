@@ -11,8 +11,12 @@ metadata and hashes. **Your media bytes never leave your process in this mode.**
 
 ## Install
 
+[Download oprindo-sdk-1.1.0.tgz](https://github.com/hamsasoftware/oprindo-sdk-js/releases/download/v1.1.0/oprindo-sdk-1.1.0.tgz) into your project directory.
+You can verify the file against the [release checksum](https://github.com/hamsasoftware/oprindo-sdk-js/releases/download/v1.1.0/SHA256SUMS).
+Run the following command from that directory.
+
 ```sh
-npm install "@oprindo/sdk@^1.1.0"
+npm install ./oprindo-sdk-1.1.0.tgz
 ```
 
 ## Mark
