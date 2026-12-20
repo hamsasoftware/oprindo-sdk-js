@@ -11,13 +11,46 @@ metadata and hashes. **Your media bytes never leave your process in this mode.**
 
 ## Install
 
-[Download oprindo-sdk-1.1.0.tgz](https://github.com/hamsasoftware/oprindo-sdk-js/releases/download/v1.1.0/oprindo-sdk-1.1.0.tgz) into your project directory.
-You can verify the file against the [release checksum](https://github.com/hamsasoftware/oprindo-sdk-js/releases/download/v1.1.0/SHA256SUMS).
-Run the following command from that directory.
+Use Node.js 22 or newer. Run this command in your project directory.
 
 ```sh
-npm install ./oprindo-sdk-1.1.0.tgz
+npm install @oprindo/sdk@1.1.1
 ```
+
+### What's new in 1.1.1
+
+The SDK ships the C2PA 0.7.0 runtime for Linux (glibc, x64 and arm64),
+macOS (x64 and arm64) and Windows (x64). The single download is about 79 MB.
+It works with install scripts disabled. It has no runtime npm dependencies,
+requires no npm overrides and makes no first-use downloads. Keep the
+`dist/native` directory when packaging your app. For a bundled server, treat
+`@oprindo/sdk` as an external Node package.
+
+Oprindo's signing and verification APIs are unchanged. The build verifies
+each [upstream binary](https://github.com/contentauth/c2pa-js/releases/tag/%40contentauth%2Fc2pa-node%400.7.0)
+and archive against pinned SHA-256 digests. See `dist/native/native-runtime.json`
+and `dist/native/LICENSE` for the upstream version, digests and MIT licence.
+
+<details>
+<summary>Staying on 1.1.0 temporarily?</summary>
+
+Run `npm install @oprindo/sdk@1.1.0`. This older release pulls in the upstream
+archive installer. To avoid its flagged dependencies, merge the following into
+your application's root `package.json`, run `npm install` and check
+`npm audit --omit=dev`. After upgrading to 1.1.1 you can remove this override
+if no other package requires it.
+
+```json
+{
+  "overrides": {
+    "@contentauth/c2pa-node@0.7.0": {
+      "unzipper": "0.12.5"
+    }
+  }
+}
+```
+
+</details>
 
 ## Mark
 
@@ -43,7 +76,7 @@ visible sandbox marker in the manifest's generator info.
 
 ### Still WebP and AVIF
 
-Version 1.1.0 enables all four formats by default. Use `extendedFormats: false`
+Since version 1.1.0 the SDK enables all four formats by default. Use `extendedFormats: false`
 to limit a client to JPEG and PNG. To try the new formats with a sandbox key,
 save this as `mark.mjs` and run `node mark.mjs`.
 
@@ -155,3 +188,13 @@ advice.
 ## License
 
 Apache-2.0
+
+## Building from source
+
+Use `npm ci --ignore-scripts`, then `npm run build` and `npm test`.
+The build stages the current platform for development. `npm pack` stages
+all five targets. Run `npm run check:package` to audit and verify a clean
+installation of the resulting archive. When updating the native runtime,
+review the upstream release and licence and update both checksums for every
+target in `scripts/native-runtime.json`. Native libraries require their own
+security review in addition to npm audit.

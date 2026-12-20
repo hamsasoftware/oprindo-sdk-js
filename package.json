@@ -1,6 +1,6 @@
 {
   "name": "@oprindo/sdk",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
@@ -10,15 +10,13 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/build-native.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "prepare": "tsc -p tsconfig.build.json",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "prepack": "npm run build && node scripts/build-native.mjs --all",
+    "check:package": "node scripts/check-package.mjs"
   },
-  "dependencies": {
-    "@contentauth/c2pa-node": "0.7.0"
-  },
-  "description": "Oprindo SDK — C2PA signing identity and implementation evidence for generative-AI providers. Content-local by default.",
+  "description": "Oprindo SDK \u2014 C2PA signing identity and implementation evidence for generative-AI providers. Content-local by default.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hamsasoftware/oprindo-sdk-js.git"
@@ -40,7 +38,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "author": "Hamsa Software Ltd (https://oprindo.com)",
   "bugs": "https://github.com/hamsasoftware/oprindo-sdk-js/issues",
@@ -48,8 +46,21 @@
     "access": "public"
   },
   "devDependencies": {
+    "@contentauth/c2pa-node": "0.7.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.5.3",
-    "tsx": "^4.19.0"
+    "tsx": "^4.19.0",
+    "unzipper": "0.12.5"
+  },
+  "imports": {
+    "#c2pa": {
+      "types": "@contentauth/c2pa-node",
+      "default": "./dist/native/index.js"
+    }
+  },
+  "overrides": {
+    "@contentauth/c2pa-node@0.7.0": {
+      "unzipper": "0.12.5"
+    }
   }
 }

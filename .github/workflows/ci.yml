@@ -2,6 +2,8 @@ name: ci
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -13,8 +15,20 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - run: npm pack --ignore-scripts --dry-run
+      - if: matrix.node == 24
+        run: npm pack
+      - if: matrix.node == 24
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: oprindo-sdk-*.tgz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  consumer:
+    needs: check
+    uses: ./.github/workflows/check-package.yml

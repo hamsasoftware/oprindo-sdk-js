@@ -43,20 +43,25 @@ jobs:
             git diff --exit-code --quiet "refs/tags/v$version" HEAD -- . \
               ':(exclude)README.md' ':(exclude).github/workflows'
           fi
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - run: npm pack --ignore-scripts
+      - run: npm pack
       - uses: actions/upload-artifact@v4
         with:
           name: npm-package
           path: oprindo-sdk-*.tgz
           if-no-files-found: error
           retention-days: 2
+          compression-level: 0
+
+  consumer:
+    needs: build
+    uses: ./.github/workflows/check-package.yml
 
   publish:
-    needs: build
+    needs: consumer
     runs-on: ubuntu-latest
     permissions:
       contents: read

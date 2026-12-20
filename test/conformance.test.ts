@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { localSigner } from "./local-signer.js";
-import { Builder, Reader } from "@contentauth/c2pa-node";
+import { Builder, Reader } from "#c2pa";
 import { Oprindo, OprindoError } from "../src/index.js";
 import { ALPHA_AVIF, FFMPEG_AVIF, TINY_AVIF } from "./avif-fixture.js";
 import { ALPHA_WEBP, LOSSLESS_WEBP, TINY_WEBP } from "./webp-fixture.js";
