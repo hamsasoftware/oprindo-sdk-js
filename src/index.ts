@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { Reader, Builder } from "@contentauth/c2pa-node";
+import { Reader, Builder } from "#c2pa";
 import { withActionsAssertionFirst } from "./c2pa/claim-order.js";
 import {
   manifestStoreFragments,

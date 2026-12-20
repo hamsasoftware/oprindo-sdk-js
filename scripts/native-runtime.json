@@ -1,0 +1,33 @@
+{
+  "package": "@contentauth/c2pa-node",
+  "version": "0.7.0",
+  "source": "https://github.com/contentauth/c2pa-js/releases/tag/%40contentauth%2Fc2pa-node%400.7.0",
+  "license": "MIT",
+  "targets": {
+    "darwin-arm64": {
+      "target": "aarch64-apple-darwin",
+      "zip": "4af37b8be90aaeebf5affdc5d4158859bdf21c26d333e145546d8d6dd4495655",
+      "binary": "ce43e58b78107191b7b05b9086c70878501b67f6a30dc7da6ab055151ab11429"
+    },
+    "darwin-x64": {
+      "target": "x86_64-apple-darwin",
+      "zip": "0d38518fbb51f5cc1d7ed0d489307920d15b54a1ab24f244e0eb3a8bfb9ab087",
+      "binary": "8f24cc2eb9ef5402c43a22943e84f8c3766d75310aa335a488e1d95d4d66ca7c"
+    },
+    "linux-arm64": {
+      "target": "aarch64-unknown-linux-gnu",
+      "zip": "9673008d103386622908f6877328edf0bd7d718930401dd8394ea3fb13fbd336",
+      "binary": "01ba06def11412a53f5c166e03f02d96344a8a82d9e43d02e6f5de6cd7a6ae2f"
+    },
+    "linux-x64": {
+      "target": "x86_64-unknown-linux-gnu",
+      "zip": "d6fa9505aec7474e85ca939cace0e579ccbe1c00f57764f2304caef31771bf84",
+      "binary": "ec389281160ccab83e0acd184149741a344ca49391bfcc13337dc1002146339a"
+    },
+    "win32-x64": {
+      "target": "x86_64-pc-windows-msvc",
+      "zip": "f363bce28a79528a27b1b5f1236ee15f3d42abc1d0ae312ba81c0a387d5cb26b",
+      "binary": "50a0801b3936cde7dae7c6cae07c9ccbeda486225ef06f2b4102fe8e8725aae2"
+    }
+  }
+}
